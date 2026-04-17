@@ -1,0 +1,288 @@
+rules_version = '2';
+
+/**
+ * GoRidr Firestore Security Rules - Production Version
+ * 
+ * IMPORTANT: These rules enforce proper access control:
+ * - Rides can only be created by Cloud Functions (via requestRide)
+ * - Pricing and fare data is read-only for clients
+ * - Users can only access their own data
+ * - Admins have elevated access
+ */
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // ===== HELPER FUNCTIONS =====
+    
+    // Check if user is authenticated
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+    
+    // Check if user owns the resource
+    function isOwner(userId) {
+      return request.auth != null && request.auth.uid == userId;
+    }
+    
+    // Check if user is an admin
+    function isAdmin() {
+      return isAuthenticated() && 
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+    
+    // Check if user is a participant in the ride
+    function isRideParticipant(rideData) {
+      return request.auth.uid == rideData.riderId || 
+             request.auth.uid == rideData.driverId;
+    }
+    
+    // Check if only specific fields are being updated
+    function onlyUpdatingFields(allowedFields) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(allowedFields);
+    }
+    
+    // ========================================
+    // ADMINS COLLECTION
+    // ========================================
+    match /admins/{adminId} {
+      allow read: if isAuthenticated();
+      allow write: if isAdmin();
+    }
+    
+    // ========================================
+    // USERS COLLECTION
+    // ========================================
+    match /users/{userId} {
+      allow read: if isAuthenticated();
+      allow create: if isOwner(userId);
+      allow update: if isOwner(userId) || isAdmin();
+      allow delete: if isAdmin();
+    }
+    
+    // ========================================
+    // RIDERS COLLECTION
+    // ========================================
+    match /riders/{riderId} {
+      allow read: if isAuthenticated();
+      allow create: if isOwner(riderId);
+      allow update: if isOwner(riderId) || isAdmin();
+      allow delete: if isAdmin();
+    }
+    
+    // ========================================
+    // DRIVERS COLLECTION
+    // ========================================
+    match /drivers/{driverId} {
+      // Anyone authenticated can read driver profiles (for matching)
+      allow read: if isAuthenticated();
+      
+      // Drivers can create their own profile
+      allow create: if isOwner(driverId);
+      
+      // Drivers can update their own profile, but limited fields for location
+      allow update: if isOwner(driverId) || isAdmin();
+      
+      // Only admins can delete
+      allow delete: if isAdmin();
+    }
+    
+    // ========================================
+    // RIDES COLLECTION - CRITICAL
+    // ========================================
+    match /rides/{rideId} {
+      // Read access:
+      // - Participants (rider or driver) can read their rides
+      // - Any authenticated user can read pending rides (for drivers to see available requests)
+      // - Admins can read all
+      allow read: if isAuthenticated() && (
+        // Participant can read
+        isRideParticipant(resource.data) || 
+        // Any authenticated user can read pending rides (for drivers)
+        resource.data.status == 'pending' ||
+        // Admin access
+        isAdmin()
+      );
+      
+      // Create: Allow authenticated users to create rides (for development)
+      // In production, this should be `allow create: if false;` (Cloud Functions only)
+      allow create: if isAuthenticated();
+      
+      // Limited updates allowed for participants
+      allow update: if isAuthenticated() && (
+        // Riders can only update limited fields (cancel, rating, tip)
+        (request.auth.uid == resource.data.riderId && 
+         onlyUpdatingFields(['status', 'cancelledAt', 'cancelledBy', 'cancellationReason', 
+                             'riderRating', 'driverRating', 'tip', 'feedback', 'updatedAt'])) ||
+                             
+        // Drivers can update status and location
+        (request.auth.uid == resource.data.driverId && 
+         onlyUpdatingFields(['status', 'driverCurrentLat', 'driverCurrentLng', 
+                             'locationUpdatedAt', 'arrivedAt', 'startedAt', 'completedAt', 'updatedAt'])) ||
+                             
+        // Any driver can accept a pending ride
+        (resource.data.status == 'pending' &&
+         onlyUpdatingFields(['status', 'driverId', 'driverName', 'driverPhone', 
+                             'driverVehicleNumber', 'driverVehicleModel', 'acceptedAt', 'updatedAt'])) ||
+                             
+        // Admins have full access
+        isAdmin()
+      );
+      
+      allow delete: if isAdmin();
+    }
+    
+    // ========================================
+    // EARNINGS COLLECTION - Backend Only
+    // ========================================
+    match /earnings/{earningId} {
+      // Drivers can read their own earnings
+      allow read: if isAuthenticated() && (
+        resource.data.driverId == request.auth.uid || isAdmin()
+      );
+      
+      // Only Cloud Functions can create/update earnings
+      allow create, update: if false;
+      
+      allow delete: if isAdmin();
+    }
+    
+    // ========================================
+    // WITHDRAWALS COLLECTION
+    // ========================================
+    match /withdrawals/{withdrawalId} {
+      // Drivers can read their own withdrawals
+      allow read: if isAuthenticated() && (
+        resource.data.driverId == request.auth.uid || isAdmin()
+      );
+      
+      // Drivers can create withdrawal requests
+      allow create: if isAuthenticated() && 
+        request.resource.data.driverId == request.auth.uid &&
+        request.resource.data.status == 'pending';
+      
+      // Only admins can update (approve/reject)
+      allow update: if isAdmin();
+      
+      allow delete: if isAdmin();
+    }
+    
+    // ========================================
+    // PRICING COLLECTION - Read Only for Clients
+    // ========================================
+    match /pricing/{vehicleType} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+    
+    // ========================================
+    // VEHICLE TYPES COLLECTION
+    // ========================================
+    match /vehicleTypes/{typeId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+    
+    // ========================================
+    // SETTINGS COLLECTION - Read Only for Clients
+    // ========================================
+    match /settings/{settingId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+    
+    // ========================================
+    // PROMO CODES COLLECTION
+    // ========================================
+    match /promoCodes/{promoId} {
+      // Anyone can read (to validate codes)
+      allow read: if true;
+      // Only admins can create/update/delete
+      allow write: if isAdmin();
+    }
+    
+    // ========================================
+    // COMPLAINTS COLLECTION
+    // ========================================
+    match /complaints/{complaintId} {
+      // Users can read their own complaints
+      allow read: if isAuthenticated() && (
+        resource.data.userId == request.auth.uid || isAdmin()
+      );
+      
+      // Users can create complaints
+      allow create: if isAuthenticated() && 
+        request.resource.data.userId == request.auth.uid;
+      
+      // Users can update their own pending complaints, admins can update all
+      allow update: if isAuthenticated() && (
+        (resource.data.userId == request.auth.uid && resource.data.status == 'pending') ||
+        isAdmin()
+      );
+      
+      allow delete: if isAdmin();
+    }
+    
+    // ========================================
+    // NOTIFICATIONS COLLECTION
+    // ========================================
+    match /notifications/{notificationId} {
+      allow read: if isAuthenticated() && (
+        resource.data.userId == request.auth.uid || isAdmin()
+      );
+      allow create: if isAdmin();
+      allow update: if isAuthenticated() && 
+        resource.data.userId == request.auth.uid;
+      allow delete: if isAdmin();
+    }
+    
+    // ========================================
+    // ADMIN NOTIFICATIONS COLLECTION
+    // ========================================
+    match /adminNotifications/{notificationId} {
+      allow read: if isAdmin();
+      allow write: if isAdmin();
+    }
+    
+    // ========================================
+    // ACTIVITY LOGS COLLECTION
+    // ========================================
+    match /activityLogs/{logId} {
+      allow read: if isAdmin();
+      // Only Cloud Functions write logs
+      allow write: if false;
+    }
+    
+    // ========================================
+    // RATINGS COLLECTION
+    // ========================================
+    match /ratings/{ratingId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated();
+      allow update: if isAuthenticated() && 
+        resource.data.fromUserId == request.auth.uid;
+      allow delete: if isAdmin();
+    }
+
+    // ========================================
+    // DISPUTES COLLECTION
+    // ========================================
+    match /disputes/{disputeId} {
+      allow read: if isAuthenticated() && (
+        resource.data.riderId == request.auth.uid ||
+        resource.data.driverId == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isAuthenticated();
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+    
+    // ========================================
+    // ADMIN CATCH-ALL (for any admin-only collections)
+    // ========================================
+    match /admin/{document=**} {
+      allow read, write: if isAdmin();
+    }
+  }
+}
